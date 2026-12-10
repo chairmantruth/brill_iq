@@ -1,0 +1,15 @@
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+*.db
+*.sqlite3
+uploads/
+.venv/
+venv/
+node_modules/
+.vercel/
+.DS_Store
+
+.cache/
