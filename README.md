@@ -35,6 +35,18 @@ Open `http://localhost:8000` and `http://localhost:8000/docs`. Local development
 
 `/.env` is ignored by Git. Never commit credentials. Set production values through Vercel's environment-variable settings.
 
+## Vercel runtime requirements
+
+- Do not deploy with SQLite. On Vercel, set `DATABASE_URL` to managed PostgreSQL before signup, login, quiz, class, or report routes are used. The API returns an explicit `setup_required` health state and HTTP 503 for database-dependent routes when this is missing; it does not silently create a temporary production database.
+- Set `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, and `SUPABASE_STORAGE_BUCKET` for persistent material uploads. Vercel's `/tmp` storage is only a temporary fallback and is not used for saved production uploads.
+- For Google sign-in set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI=https://brilliq-app.vercel.app/api/auth/google/callback`, `FRONTEND_URL=https://brilliq-app.vercel.app/`, `PUBLIC_APP_URL=https://brilliq-app.vercel.app`, and `COOKIE_SECURE=true` in Vercel's server-side environment settings. Add the callback URL as an authorized redirect in Google Cloud Console.
+- Never commit `.env`. Use `.env.example` only as a placeholder template and keep `.env` ignored.
+
+## Archive and account controls
+
+- Creators can archive their own quizzes, materials, and classes. Workspace owners can archive any workspace item. Archived items are hidden from normal lists and public quiz links, and can be restored by the archiver or a workspace owner from Settings → Open archive.
+- Account closure requires an email confirmation and, for password accounts, the current password. It archives content authored by the account, transfers owned workspaces to an active collaborator where possible, revokes the session, and anonymizes learner-identifying details on retained attempts and certificates. This is a soft archive/anonymization flow, not a legal guarantee of erasure from backups or third-party providers.
+
 ## Current integration limits
 
 - `.doc` and PowerPoint extraction are not enabled. Scanned PDFs need OCR. DOCX colored text is flagged at paragraph level; selectable PDF text is extracted, but PDF font-color answer detection is not implemented.
