@@ -1,5 +1,5 @@
 from __future__ import annotations
-import io, json, os, random, re, secrets, smtplib, tempfile
+import io, json, os, random, re, secrets, smtplib, tempfile, threading, logging
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
@@ -21,18 +21,42 @@ from sqlalchemy.pool import NullPool
 
 load_dotenv()
 ROOT=Path(__file__).resolve().parent.parent
-UPLOAD_ROOT=Path(os.getenv('UPLOAD_DIR',str(ROOT/'uploads')));UPLOAD_ROOT.mkdir(parents=True,exist_ok=True)
-DB_URL=os.getenv('DATABASE_URL',f"sqlite:///{ROOT/'brilliq.db'}")
-if DB_URL.startswith('postgres://'):DB_URL='postgresql+psycopg://'+DB_URL[len('postgres://'):]
-elif DB_URL.startswith('postgresql://'):DB_URL='postgresql+psycopg://'+DB_URL[len('postgresql://'):]
-_engine_options={'connect_args':{'check_same_thread':False},'pool_pre_ping':True} if DB_URL.startswith('sqlite') else {'pool_pre_ping':True,'poolclass':NullPool if os.getenv('VERCEL') else None}
+IS_VERCEL=bool(os.getenv('VERCEL'))
+UPLOAD_ROOT=Path(os.getenv('UPLOAD_DIR','/tmp/brilliq-uploads' if IS_VERCEL else str(ROOT/'uploads')))
+try: UPLOAD_ROOT.mkdir(parents=True,exist_ok=True)
+except OSError: logging.exception('Upload directory is not writable')
+_raw_db_url=os.getenv('DATABASE_URL','').strip()
+if not IS_VERCEL and not _raw_db_url:_raw_db_url=f"sqlite:///{ROOT/'brilliq.db'}"
+if _raw_db_url.startswith('postgres://'):_raw_db_url='postgresql+psycopg://'+_raw_db_url[len('postgres://'):]
+elif _raw_db_url.startswith('postgresql://'):_raw_db_url='postgresql+psycopg://'+_raw_db_url[len('postgresql://'):]
+DB_URL=_raw_db_url
+if IS_VERCEL and DB_URL.startswith('sqlite'):DB_URL=''
+_engine_options={'connect_args':{'check_same_thread':False},'pool_pre_ping':True} if DB_URL.startswith('sqlite') else {'pool_pre_ping':True,'poolclass':NullPool if IS_VERCEL else None}
 _engine_options={k:v for k,v in _engine_options.items() if v is not None}
-engine=create_engine(DB_URL,**_engine_options)
-SessionLocal=sessionmaker(bind=engine,autoflush=False,expire_on_commit=False)
+engine=create_engine(DB_URL,**_engine_options) if DB_URL else None
+SessionLocal=sessionmaker(bind=engine,autoflush=False,expire_on_commit=False) if engine else None
 JWT_SECRET=os.getenv('JWT_SECRET','dev-only-change-me');JWT_ALG='HS256';JWT_HOURS=int(os.getenv('JWT_HOURS','24'))
 MAX_BYTES=int(os.getenv('MAX_UPLOAD_MB','25'))*1024*1024
 pwd=PasswordHash.recommended()
 class Base(DeclarativeBase):pass
+_DB_READY=False
+_DB_LOCK=threading.Lock()
+def ensure_database():
+ global _DB_READY
+ if engine is None or SessionLocal is None:raise HTTPException(503,'Production database is not configured. Set DATABASE_URL to a managed PostgreSQL database in Vercel.')
+ if not _DB_READY:
+  try:
+   with _DB_LOCK:
+    if not _DB_READY:
+     Base.metadata.create_all(engine)
+     # Lightweight migration for installations created before class creator tracking.
+     from sqlalchemy import inspect
+     if 'classes' in inspect(engine).get_table_names() and 'created_by' not in {c['name'] for c in inspect(engine).get_columns('classes')}:
+      with engine.begin() as conn:conn.exec_driver_sql('ALTER TABLE classes ADD COLUMN created_by INTEGER')
+     _DB_READY=True
+  except Exception as exc:
+   logging.exception('Brill IQ database initialization failed')
+   raise HTTPException(503,'Database unavailable or schema initialization failed. Check the Vercel DATABASE_URL and database access.') from exc
 class User(Base):
  __tablename__='users';id:Mapped[int]=mapped_column(primary_key=True);name:Mapped[str]=mapped_column(String(160));email:Mapped[str]=mapped_column(String(320),unique=True,index=True);phone:Mapped[Optional[str]]=mapped_column(String(40),nullable=True);password_hash:Mapped[Optional[str]]=mapped_column(String(255),nullable=True);google_sub:Mapped[Optional[str]]=mapped_column(String(255),unique=True,nullable=True);role:Mapped[str]=mapped_column(String(30),default='instructor');created_at:Mapped[datetime]=mapped_column(DateTime(timezone=True),default=lambda:datetime.now(timezone.utc))
 class Workspace(Base):
@@ -40,7 +64,7 @@ class Workspace(Base):
 class Membership(Base):
  __tablename__='memberships';id:Mapped[int]=mapped_column(primary_key=True);workspace_id:Mapped[int]=mapped_column(ForeignKey('workspaces.id'),index=True);user_id:Mapped[int]=mapped_column(ForeignKey('users.id'),index=True);role:Mapped[str]=mapped_column(String(30),default='owner')
 class ClassRoom(Base):
- __tablename__='classes';id:Mapped[int]=mapped_column(primary_key=True);workspace_id:Mapped[int]=mapped_column(ForeignKey('workspaces.id'),index=True);title:Mapped[str]=mapped_column(String(180));join_code:Mapped[str]=mapped_column(String(30),unique=True,index=True,default=lambda:secrets.token_urlsafe(8));join_policy:Mapped[str]=mapped_column(String(30),default='approval')
+ __tablename__='classes';id:Mapped[int]=mapped_column(primary_key=True);workspace_id:Mapped[int]=mapped_column(ForeignKey('workspaces.id'),index=True);created_by:Mapped[Optional[int]]=mapped_column(Integer,nullable=True,index=True);title:Mapped[str]=mapped_column(String(180));join_code:Mapped[str]=mapped_column(String(30),unique=True,index=True,default=lambda:secrets.token_urlsafe(8));join_policy:Mapped[str]=mapped_column(String(30),default='approval')
 class JoinRequest(Base):
  __tablename__='class_join_requests';id:Mapped[int]=mapped_column(primary_key=True);class_id:Mapped[int]=mapped_column(ForeignKey('classes.id'),index=True);user_id:Mapped[int]=mapped_column(ForeignKey('users.id'),index=True);status:Mapped[str]=mapped_column(String(30),default='pending')
 class ClassEnrollment(Base):
@@ -57,10 +81,12 @@ class Certificate(Base):
  __tablename__='certificates';id:Mapped[int]=mapped_column(primary_key=True);workspace_id:Mapped[int]=mapped_column(ForeignKey('workspaces.id'),index=True);attempt_id:Mapped[Optional[int]]=mapped_column(ForeignKey('attempts.id'),nullable=True);student_name:Mapped[str]=mapped_column(String(160));student_email:Mapped[str]=mapped_column(String(320));school_name:Mapped[str]=mapped_column(String(180));course_name:Mapped[str]=mapped_column(String(180));completion_date:Mapped[str]=mapped_column(String(20));token:Mapped[str]=mapped_column(String(64),unique=True,default=lambda:secrets.token_urlsafe(24))
 class EmailJob(Base):
  __tablename__='email_jobs';id:Mapped[int]=mapped_column(primary_key=True);attempt_id:Mapped[int]=mapped_column(ForeignKey('attempts.id'),index=True);scheduled_at:Mapped[datetime]=mapped_column(DateTime(timezone=True),index=True);status:Mapped[str]=mapped_column(String(20),default='pending');last_error:Mapped[Optional[str]]=mapped_column(Text,nullable=True)
-Base.metadata.create_all(engine)
+class ArchivedItem(Base):
+ __tablename__='archived_items';id:Mapped[int]=mapped_column(primary_key=True);workspace_id:Mapped[int]=mapped_column(ForeignKey('workspaces.id'),index=True);entity_type:Mapped[str]=mapped_column(String(30),index=True);entity_id:Mapped[int]=mapped_column(Integer,index=True);archived_by:Mapped[int]=mapped_column(ForeignKey('users.id'),index=True);archived_at:Mapped[datetime]=mapped_column(DateTime(timezone=True),default=lambda:datetime.now(timezone.utc))
 app=FastAPI(title='Brill IQ API',version='0.1.0')
 app.add_middleware(CORSMiddleware,allow_origins=[x.strip() for x in os.getenv('CORS_ORIGINS','*').split(',')],allow_credentials=True,allow_methods=['*'],allow_headers=['*'])
 def get_db():
+ ensure_database()
  db=SessionLocal()
  try:yield db
  finally:db.close()
@@ -72,7 +98,7 @@ def get_user(request:Request,db:Session=Depends(get_db)):
  try:u_id=int(jwt.decode(t,JWT_SECRET,algorithms=[JWT_ALG])['sub'])
  except Exception:raise HTTPException(401,'Session expired')
  u=db.get(User,u_id)
- if not u:raise HTTPException(401,'Account not found')
+ if not u or u.role=='closed':raise HTTPException(401,'Account not found or closed')
  return u
 def workspace_for(db,user,workspace_id=None):
  if workspace_id:
@@ -86,10 +112,22 @@ def workspace_for(db,user,workspace_id=None):
 def can_edit(db,quiz,user):
  m=db.scalar(select(Membership).where(Membership.workspace_id==quiz.workspace_id,Membership.user_id==user.id))
  return bool(m and m.role in {'owner','editor','instructor'})
+def is_archived(db,entity_type,entity_id):
+ return db.scalar(select(ArchivedItem.id).where(ArchivedItem.entity_type==entity_type,ArchivedItem.entity_id==entity_id)) is not None
+def membership_role(db,workspace_id,user_id):
+ m=db.scalar(select(Membership).where(Membership.workspace_id==workspace_id,Membership.user_id==user_id))
+ return m.role if m else None
+def archive_title(db,entry):
+ model={'quiz':Quiz,'material':Material,'class':ClassRoom}.get(entry.entity_type)
+ item=db.get(model,entry.entity_id) if model else None
+ if not item:return '(item no longer available)'
+ return item.title if entry.entity_type in {'quiz','class'} else item.filename
 def user_payload(u):return {'id':u.id,'name':u.name,'email':u.email,'phone':u.phone,'role':u.role}
 
 class RegisterIn(BaseModel):name:str=Field(min_length=1,max_length=160);email:EmailStr;password:str=Field(min_length=8,max_length=120);phone:Optional[str]=None;workspace_name:str='My school'
 class LoginIn(BaseModel):email:EmailStr;password:str
+class ConfirmCloseIn(BaseModel):confirm_email:EmailStr;password:Optional[str]=None
+class ProfileUpdateIn(BaseModel):name:str=Field(min_length=1,max_length=160);email:EmailStr;phone:Optional[str]=None
 class WorkspaceIn(BaseModel):name:str=Field(min_length=2,max_length=180);school_name:Optional[str]=None
 class ClassIn(BaseModel):title:str=Field(min_length=2,max_length=180);join_policy:str='approval'
 class QuestionIn(BaseModel):id:Optional[str]=None;prompt:str=Field(min_length=3,max_length=2000);type:str='multiple_choice';options:list[str]=Field(default_factory=list);correct:list[int]=Field(default_factory=list);explanation:str='';source_ref:Optional[str]=None;multi_select:bool=False
@@ -194,7 +232,7 @@ def public_quiz(q):
  return {'id':q.id,'title':q.title,'description':q.description,'questions':[{'id':x['id'],'prompt':x['prompt'],'type':x.get('type'),'options':x.get('options',[]),'multi_select':x.get('multi_select',False)} for x in q.questions],'settings':{'duration_seconds':s.get('duration_seconds'),'per_question_seconds':s.get('per_question_seconds'),'closes_at':s.get('closes_at'),'pass_mark':s.get('pass_mark',0),'show_score':s.get('show_score',True),'show_leaderboard':s.get('show_leaderboard',True),'custom_message':s.get('custom_message',''),'delay_hours':s.get('delay_hours',24),'show_detailed_report':s.get('show_detailed_report',True)}}
 def find_quiz(db,slug):
  q=db.scalar(select(Quiz).where(Quiz.slug==slug))
- if not q or not q.published:raise HTTPException(404,'Published quiz not found')
+ if not q or not q.published or is_archived(db,'quiz',q.id):raise HTTPException(404,'Published quiz not found')
  return q
 def check_window(q):
  s=q.settings or {};n=utcnow()
@@ -221,6 +259,7 @@ async def whatsapp_send(phone,params):
  return r.json()
 def put_storage(filename,data):
  url=os.getenv('SUPABASE_URL');key=os.getenv('SUPABASE_SERVICE_ROLE_KEY');bucket=os.getenv('SUPABASE_STORAGE_BUCKET','brilliq-materials');obj=f"{secrets.token_hex(12)}/{Path(filename).name}"
+ if IS_VERCEL and not (url and key):raise HTTPException(503,'Persistent uploads are not configured. Set Supabase Storage credentials before uploading on Vercel.')
  if url and key:
   import httpx as sync_httpx
   r=sync_httpx.put(f'{url.rstrip("/")}/storage/v1/object/{bucket}/{obj}',content=data,headers={'Authorization':f'Bearer {key}','Content-Type':'application/octet-stream','x-upsert':'false'},timeout=60)
@@ -229,7 +268,12 @@ def put_storage(filename,data):
  path=UPLOAD_ROOT/obj;path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(data);return 'local:'+obj
 
 @app.get('/api/health')
-def health():return {'ok':True,'service':'Brill IQ API','version':app.version,'database':'postgres' if DB_URL.startswith('postgres') else 'sqlite-dev'}
+def health():
+ try:
+  ensure_database()
+  return {'ok':True,'ready':True,'service':'Brill IQ API','version':app.version,'database':'postgres' if DB_URL.startswith('postgres') else 'sqlite-dev'}
+ except HTTPException as exc:
+  return {'ok':True,'ready':False,'service':'Brill IQ API','version':app.version,'database':'unconfigured' if not DB_URL else 'unavailable','setup_required':exc.detail}
 def create_account(data,role,db):
  email=str(data.email).lower()
  if db.scalar(select(User).where(User.email==email)):raise HTTPException(409,'Email already registered')
@@ -247,6 +291,13 @@ def login(data:LoginIn,db:Session=Depends(get_db)):
  return {'access_token':token_for(u),'token_type':'bearer','user':user_payload(u)}
 @app.get('/api/auth/me')
 def me(user:User=Depends(get_user)):return {'user':user_payload(user)}
+@app.patch('/api/auth/me')
+def update_profile(data:ProfileUpdateIn,user:User=Depends(get_user),db:Session=Depends(get_db)):
+ email=str(data.email).lower()
+ duplicate=db.scalar(select(User).where(User.email==email,User.id!=user.id))
+ if duplicate:raise HTTPException(409,'That email address is already used by another account')
+ user.name=data.name.strip();user.email=email;user.phone=data.phone.strip() if data.phone else None;db.commit();db.refresh(user)
+ return {'user':user_payload(user)}
 # Google OAuth routes are enabled only when secrets have been configured.
 oauth=OAuth()
 if os.getenv('GOOGLE_CLIENT_ID') and os.getenv('GOOGLE_CLIENT_SECRET'):
@@ -266,7 +317,7 @@ async def google_callback(request:Request,db:Session=Depends(get_db)):
  u=db.scalar(select(User).where(User.email==email))
  if not u:
   u=User(name=info.get('name') or email.split('@')[0],email=email,google_sub=sub,role='instructor');db.add(u);db.flush();ws=Workspace(name='My school',school_name='My school',owner_id=u.id);db.add(ws);db.flush();db.add(Membership(workspace_id=ws.id,user_id=u.id,role='owner'));db.commit()
- r=RedirectResponse(os.getenv('FRONTEND_URL','/'));r.set_cookie('brilliq_access',token_for(u),httponly=True,secure=os.getenv('COOKIE_SECURE','false').lower()=='true',samesite='lax',max_age=JWT_HOURS*3600);return r
+ r=RedirectResponse(os.getenv('FRONTEND_URL','/'));r.set_cookie('brilliq_access',token_for(u),httponly=True,secure=os.getenv('COOKIE_SECURE','true' if IS_VERCEL else 'false').lower()=='true',samesite='lax',max_age=JWT_HOURS*3600);return r
 @app.post('/api/auth/phone/start')
 async def phone_start(phone:str=Form(...)):
  sid=os.getenv('TWILIO_VERIFY_SERVICE_SID');acct=os.getenv('TWILIO_ACCOUNT_SID');tok=os.getenv('TWILIO_AUTH_TOKEN')
@@ -285,10 +336,70 @@ async def phone_verify(phone:str=Form(...),code:str=Form(...),name:str=Form('Stu
   u=User(name=name,email=re.sub(r'\D','',phone)+'@phone.brilliq.invalid',phone=phone,role='student');db.add(u);db.flush();ws=Workspace(name='Learner profile',owner_id=u.id);db.add(ws);db.flush();db.add(Membership(workspace_id=ws.id,user_id=u.id,role='owner'));db.commit()
  return {'access_token':token_for(u),'token_type':'bearer','user':user_payload(u)}
 @app.get('/api/auth/config')
-def auth_config():return {'google_oauth':bool(os.getenv('GOOGLE_CLIENT_ID') and os.getenv('GOOGLE_CLIENT_SECRET')),'phone_otp':bool(os.getenv('TWILIO_VERIFY_SERVICE_SID')),'email_password':True}
+def auth_config():return {'google_oauth':bool(os.getenv('GOOGLE_CLIENT_ID') and os.getenv('GOOGLE_CLIENT_SECRET')),'database_configured':engine is not None,'phone_otp':bool(os.getenv('TWILIO_VERIFY_SERVICE_SID')),'email_password':True}
+@app.post('/api/account/close')
+def close_account(data:ConfirmCloseIn,user:User=Depends(get_user),db:Session=Depends(get_db)):
+ if str(data.confirm_email).lower()!=user.email.lower():raise HTTPException(400,'Confirmation email must match the signed-in account')
+ if user.password_hash and (not data.password or not pwd.verify(data.password,user.password_hash)):raise HTTPException(403,'Current password is required to close this account')
+ original_email=user.email.lower();new_archives=set()
+ # Archive content created by this user before removing their workspace membership.
+ for q in db.scalars(select(Quiz).where(Quiz.owner_id==user.id)).all():
+  if not is_archived(db,'quiz',q.id):db.add(ArchivedItem(workspace_id=q.workspace_id,entity_type='quiz',entity_id=q.id,archived_by=user.id));new_archives.add(('quiz',q.id))
+ for m in db.scalars(select(Material).where(Material.owner_id==user.id)).all():
+  if not is_archived(db,'material',m.id):db.add(ArchivedItem(workspace_id=m.workspace_id,entity_type='material',entity_id=m.id,archived_by=user.id));new_archives.add(('material',m.id))
+ for c in db.scalars(select(ClassRoom).where(ClassRoom.created_by==user.id)).all():
+  if not is_archived(db,'class',c.id):db.add(ArchivedItem(workspace_id=c.workspace_id,entity_type='class',entity_id=c.id,archived_by=user.id));new_archives.add(('class',c.id))
+ # Transfer owned workspaces to an active collaborator where one exists.
+ for ws in db.scalars(select(Workspace).where(Workspace.owner_id==user.id)).all():
+  candidates=db.scalars(select(Membership).join(User,Membership.user_id==User.id).where(Membership.workspace_id==ws.id,Membership.user_id!=user.id,User.role!='closed').order_by(Membership.id)).all()
+  if candidates:
+   new_owner=candidates[0];ws.owner_id=new_owner.user_id;new_owner.role='owner'
+ # Preserve collaborators' workspaces; archive every item in a workspace that this account owns.
+ for ws in db.scalars(select(Workspace).where(Workspace.owner_id==user.id)).all():
+  for kind,model in [('quiz',Quiz),('material',Material),('class',ClassRoom)]:
+   for item in db.scalars(select(model).where(model.workspace_id==ws.id)).all():
+    if (kind,item.id) not in new_archives and not is_archived(db,kind,item.id):db.add(ArchivedItem(workspace_id=ws.id,entity_type=kind,entity_id=item.id,archived_by=user.id));new_archives.add((kind,item.id))
+ # Remove the account's learner-identifying information from attempts and certificates while retaining aggregate scores.
+ owned_attempts=db.scalars(select(Attempt).where(Attempt.participant_user_id==user.id)).all()
+ for a in owned_attempts:
+  db.query(Dispute).filter(Dispute.attempt_id==a.id).delete(synchronize_session=False)
+  a.participant_user_id=None;a.participant_name='Deleted learner';a.participant_email=f'deleted-{a.id}@privacy.brilliq.invalid';a.participant_phone=None
+ for cert in db.scalars(select(Certificate).where(Certificate.student_email.ilike(original_email))).all():
+  cert.student_name='Deleted learner';cert.student_email=f'deleted-certificate-{cert.id}@privacy.brilliq.invalid'
+ db.query(JoinRequest).filter(JoinRequest.user_id==user.id).delete(synchronize_session=False)
+ db.query(ClassEnrollment).filter(ClassEnrollment.user_id==user.id).delete(synchronize_session=False)
+ db.query(Membership).filter(Membership.user_id==user.id).delete(synchronize_session=False)
+ user.name='Closed account';user.email=f'closed-{user.id}@privacy.brilliq.invalid';user.phone=None;user.password_hash=None;user.google_sub=None;user.role='closed'
+ db.commit()
+ return {'closed':True,'message':'Account closed. Your created content is archived and learner-identifying details were removed from retained results.'}
 @app.get('/api/integrations/status')
 def integrations_status():
- return {'database':'postgres' if DB_URL.startswith('postgresql') else 'sqlite-development','storage':'supabase' if os.getenv('SUPABASE_URL') and os.getenv('SUPABASE_SERVICE_ROLE_KEY') else 'local-filesystem','question_generation':'ollama:'+os.getenv('OLLAMA_MODEL','') if os.getenv('OLLAMA_URL') and os.getenv('OLLAMA_MODEL') else 'offline-extractive','google_oauth':bool(os.getenv('GOOGLE_CLIENT_ID') and os.getenv('GOOGLE_CLIENT_SECRET')),'phone_otp':bool(os.getenv('TWILIO_VERIFY_SERVICE_SID')),'smtp':bool(os.getenv('SMTP_HOST') and os.getenv('SMTP_FROM')),'whatsapp_cloud':bool(os.getenv('WHATSAPP_ACCESS_TOKEN') and os.getenv('WHATSAPP_PHONE_NUMBER_ID') and os.getenv('WHATSAPP_TEMPLATE_NAME'))}
+ return {'database':'postgres' if DB_URL.startswith('postgresql') else 'sqlite-development' if DB_URL.startswith('sqlite') else 'not-configured','storage':'supabase' if os.getenv('SUPABASE_URL') and os.getenv('SUPABASE_SERVICE_ROLE_KEY') else 'local-filesystem','question_generation':'ollama:'+os.getenv('OLLAMA_MODEL','') if os.getenv('OLLAMA_URL') and os.getenv('OLLAMA_MODEL') else 'offline-extractive','google_oauth':bool(os.getenv('GOOGLE_CLIENT_ID') and os.getenv('GOOGLE_CLIENT_SECRET')),'phone_otp':bool(os.getenv('TWILIO_VERIFY_SERVICE_SID')),'smtp':bool(os.getenv('SMTP_HOST') and os.getenv('SMTP_FROM')),'whatsapp_cloud':bool(os.getenv('WHATSAPP_ACCESS_TOKEN') and os.getenv('WHATSAPP_PHONE_NUMBER_ID') and os.getenv('WHATSAPP_TEMPLATE_NAME'))}
+@app.post('/api/workspaces/{workspace_id}/archive/{entity_type}/{entity_id}')
+def archive_workspace_item(workspace_id:int,entity_type:str,entity_id:int,user:User=Depends(get_user),db:Session=Depends(get_db)):
+ workspace_for(db,user,workspace_id)
+ model={'quiz':Quiz,'material':Material,'class':ClassRoom}.get(entity_type)
+ if not model:raise HTTPException(404,'This item type cannot be archived')
+ item=db.get(model,entity_id)
+ if not item or item.workspace_id!=workspace_id:raise HTTPException(404,'Item not found')
+ role=membership_role(db,workspace_id,user.id)
+ creator_id=getattr(item,'owner_id',None)
+ if entity_type=='class':creator_id=item.created_by # Legacy classes without creator metadata are owner-manageable only.
+ if creator_id!=user.id and role!='owner':raise HTTPException(403,'Only the creator or a workspace owner can archive this item')
+ if is_archived(db,entity_type,entity_id):raise HTTPException(409,'Item is already archived')
+ entry=ArchivedItem(workspace_id=workspace_id,entity_type=entity_type,entity_id=entity_id,archived_by=user.id)
+ db.add(entry);db.commit();db.refresh(entry)
+ return {'id':entry.id,'entity_type':entity_type,'entity_id':entity_id,'archived':True}
+@app.get('/api/workspaces/{workspace_id}/archive')
+def list_archived_items(workspace_id:int,user:User=Depends(get_user),db:Session=Depends(get_db)):
+ workspace_for(db,user,workspace_id);entries=db.scalars(select(ArchivedItem).where(ArchivedItem.workspace_id==workspace_id).order_by(ArchivedItem.archived_at.desc())).all()
+ return [{'id':e.id,'entity_type':e.entity_type,'entity_id':e.entity_id,'title':archive_title(db,e),'archived_at':e.archived_at.isoformat()} for e in entries]
+@app.post('/api/workspaces/{workspace_id}/restore-archived/{archive_id}')
+def restore_archived_item(workspace_id:int,archive_id:int,user:User=Depends(get_user),db:Session=Depends(get_db)):
+ workspace_for(db,user,workspace_id);entry=db.get(ArchivedItem,archive_id)
+ if not entry or entry.workspace_id!=workspace_id:raise HTTPException(404,'Archived item not found')
+ if entry.archived_by!=user.id and membership_role(db,workspace_id,user.id)!='owner':raise HTTPException(403,'Only the archiver or a workspace owner can restore this item')
+ title=archive_title(db,entry);db.delete(entry);db.commit();return {'restored':True,'entity_type':entry.entity_type,'entity_id':entry.entity_id,'title':title}
 @app.post('/api/workspaces/{workspace_id}/email/test')
 def test_email(workspace_id:int,user:User=Depends(get_user),db:Session=Depends(get_db)):
  workspace_for(db,user,workspace_id);send_email(user.email,'Brill IQ email configuration test','Your Brill IQ SMTP integration is ready.');return {'sent':True,'to':user.email}
@@ -302,15 +413,15 @@ def create_workspace(data:WorkspaceIn,user:User=Depends(get_user),db:Session=Dep
 def create_class(workspace_id:int,data:ClassIn,user:User=Depends(get_user),db:Session=Depends(get_db)):
  ws=workspace_for(db,user,workspace_id)
  if data.join_policy not in {'open','approval'}:raise HTTPException(422,'join_policy must be open or approval')
- c=ClassRoom(workspace_id=ws.id,title=data.title,join_policy=data.join_policy);db.add(c);db.commit();db.refresh(c);return {'id':c.id,'title':c.title,'join_code':c.join_code,'join_url':'/join/'+c.join_code,'join_policy':c.join_policy}
+ c=ClassRoom(workspace_id=ws.id,created_by=user.id,title=data.title,join_policy=data.join_policy);db.add(c);db.commit();db.refresh(c);return {'id':c.id,'title':c.title,'join_code':c.join_code,'join_url':'/join/'+c.join_code,'join_policy':c.join_policy}
 @app.get('/api/workspaces/{workspace_id}/classes')
 def list_classes(workspace_id:int,user:User=Depends(get_user),db:Session=Depends(get_db)):
  workspace_for(db,user,workspace_id);rows=db.scalars(select(ClassRoom).where(ClassRoom.workspace_id==workspace_id).order_by(ClassRoom.id.desc())).all()
- return [{'id':c.id,'title':c.title,'join_code':c.join_code,'join_policy':c.join_policy,'join_url':'/join/'+c.join_code} for c in rows]
+ return [{'id':c.id,'title':c.title,'join_code':c.join_code,'join_policy':c.join_policy,'join_url':'/join/'+c.join_code} for c in rows if not is_archived(db,'class',c.id)]
 @app.patch('/api/classes/{class_id}/policy')
 def update_class_policy(class_id:int,policy:str=Query(...,pattern='^(open|approval)$'),user:User=Depends(get_user),db:Session=Depends(get_db)):
  c=db.get(ClassRoom,class_id)
- if not c:raise HTTPException(404,'Class not found')
+ if not c or is_archived(db,'class',class_id):raise HTTPException(404,'Class not found')
  workspace_for(db,user,c.workspace_id);c.join_policy=policy;db.commit();return {'id':c.id,'join_policy':c.join_policy}
 @app.get('/api/workspaces/{workspace_id}/join-requests')
 def list_join_requests(workspace_id:int,user:User=Depends(get_user),db:Session=Depends(get_db)):
@@ -326,14 +437,14 @@ def decide_join(class_id:int,request_id:int,status:str=Query(...,pattern='^(appr
 @app.post('/api/classes/{code}/join')
 def join_class(code:str,user:User=Depends(get_user),db:Session=Depends(get_db)):
  c=db.scalar(select(ClassRoom).where(ClassRoom.join_code==code))
- if not c:raise HTTPException(404,'Class link reset or invalid')
+ if not c or is_archived(db,'class',c.id):raise HTTPException(404,'Class link reset or invalid')
  status='approved' if c.join_policy=='open' else 'pending';req=JoinRequest(class_id=c.id,user_id=user.id,status=status);db.add(req)
  if status=='approved' and not db.scalar(select(ClassEnrollment).where(ClassEnrollment.class_id==c.id,ClassEnrollment.user_id==user.id)):db.add(ClassEnrollment(class_id=c.id,user_id=user.id))
  db.commit();return {'status':status}
 @app.post('/api/classes/{class_id}/reset-link')
 def reset_link(class_id:int,user:User=Depends(get_user),db:Session=Depends(get_db)):
  c=db.get(ClassRoom,class_id)
- if not c:raise HTTPException(404,'Class not found')
+ if not c or is_archived(db,'class',class_id):raise HTTPException(404,'Class not found')
  workspace_for(db,user,c.workspace_id);c.join_code=secrets.token_urlsafe(9);db.commit();return {'join_code':c.join_code,'join_url':'/join/'+c.join_code}
 @app.post('/api/materials/upload')
 async def upload_material(file:UploadFile=File(...),workspace_id:Optional[int]=Form(None),user:User=Depends(get_user),db:Session=Depends(get_db)):
@@ -345,11 +456,11 @@ async def upload_material(file:UploadFile=File(...),workspace_id:Optional[int]=F
  return {'id':m.id,'filename':m.filename,'chars_extracted':len(text),'sections':sections,'warnings':warnings,'color_coded_answer_runs':sum(bool(x.get('color_marked')) for x in sections)}
 @app.get('/api/materials')
 def list_materials(workspace_id:Optional[int]=None,user:User=Depends(get_user),db:Session=Depends(get_db)):
- ws=workspace_for(db,user,workspace_id);rows=db.scalars(select(Material).where(Material.workspace_id==ws.id).order_by(Material.id.desc())).all();return [{'id':x.id,'filename':x.filename,'chars_extracted':len(x.extracted_text),'sections_count':len(x.sections or []),'warnings':x.warnings} for x in rows]
+ ws=workspace_for(db,user,workspace_id);rows=db.scalars(select(Material).where(Material.workspace_id==ws.id).order_by(Material.id.desc())).all();return [{'id':x.id,'filename':x.filename,'chars_extracted':len(x.extracted_text),'sections_count':len(x.sections or []),'warnings':x.warnings} for x in rows if not is_archived(db,'material',x.id)]
 @app.post('/api/materials/{material_id}/generate')
 def generate_material(material_id:int,limit:int=Query(12,ge=1,le=40),workspace_id:Optional[int]=None,user:User=Depends(get_user),db:Session=Depends(get_db)):
  ws=workspace_for(db,user,workspace_id);m=db.get(Material,material_id)
- if not m or m.workspace_id!=ws.id:raise HTTPException(404,'Material not found')
+ if not m or m.workspace_id!=ws.id or is_archived(db,'material',m.id):raise HTTPException(404,'Material not found')
  # Optional Ollama integration; extractive generation always remains available offline.
  generated=None;provider='extractive-open'
  ollama=os.getenv('OLLAMA_URL');model=os.getenv('OLLAMA_MODEL')
@@ -365,7 +476,7 @@ def generate_material(material_id:int,limit:int=Query(12,ge=1,le=40),workspace_i
  return {'material_id':m.id,'filename':m.filename,'generator':provider,'questions':generated,'review_note':'Review every generated answer before publishing.'}
 @app.get('/api/quizzes')
 def list_quizzes(workspace_id:Optional[int]=None,user:User=Depends(get_user),db:Session=Depends(get_db)):
- ws=workspace_for(db,user,workspace_id);rows=db.scalars(select(Quiz).where(Quiz.workspace_id==ws.id).order_by(Quiz.updated_at.desc())).all();return [quiz_summary(db,q) for q in rows]
+ ws=workspace_for(db,user,workspace_id);rows=db.scalars(select(Quiz).where(Quiz.workspace_id==ws.id).order_by(Quiz.updated_at.desc())).all();return [quiz_summary(db,q) for q in rows if not is_archived(db,'quiz',q.id)]
 def quiz_summary(db,q):return {'id':q.id,'title':q.title,'slug':q.slug,'description':q.description,'class_id':q.class_id,'question_count':len(q.questions or []),'published':q.published,'settings':q.settings,'attempt_count':len(db.scalars(select(Attempt.id).where(Attempt.quiz_id==q.id)).all())}
 @app.post('/api/quizzes')
 def create_quiz(data:QuizIn,workspace_id:Optional[int]=None,user:User=Depends(get_user),db:Session=Depends(get_db)):
@@ -374,7 +485,7 @@ def create_quiz(data:QuizIn,workspace_id:Optional[int]=None,user:User=Depends(ge
 @app.put('/api/quizzes/{quiz_id}')
 def update_quiz(quiz_id:int,data:QuizIn,user:User=Depends(get_user),db:Session=Depends(get_db)):
  q=db.get(Quiz,quiz_id)
- if not q or not can_edit(db,q,user):raise HTTPException(404,'Quiz not found')
+ if not q or is_archived(db,'quiz',quiz_id) or not can_edit(db,q,user):raise HTTPException(404,'Quiz not found')
  q.title=data.title;q.description=data.description;q.class_id=data.class_id;q.questions=[normalize_question(x.model_dump()) for x in data.questions];q.settings=data.settings;q.allowed_emails=[str(x).lower() for x in data.allowed_emails];q.source_ids=data.source_material_ids;q.published=data.published;q.updated_at=utcnow();db.commit();db.refresh(q);return quiz_summary(db,q)
 @app.get('/api/quizzes/{slug}')
 def get_public_quiz(slug:str,db:Session=Depends(get_db)):
